@@ -1,4 +1,4 @@
-"""FastAPI entrypoint for Relay incident ingestion, AI triage, and SSE streaming."""
+"""FastAPI entrypoint for Relay incident ingestion, AI triage, RBAC approval, audit & SSE."""
 
 import asyncio
 import json
@@ -7,23 +7,28 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
+from relay.ai.circuit import BreakerState, CircuitBreaker
 from relay.ai.retriever import HybridRunbookRetriever
 from relay.ai.triage import TriageEngine
+from relay.auth import Role, require_operator_or_admin, resolve_role
 from relay.config import Settings, get_settings
 from relay.database import create_session_factory, iter_session
 from relay.logging_setup import configure_logging
 from relay.middleware import RequestIdMiddleware, SlidingWindowRateLimiter
 from relay.models import (
+    AuditEntryResponse,
+    AuditLogORM,
     IncidentCreate,
     IncidentORM,
     IncidentResponse,
     IncidentStatus,
     RunbookORM,
     Severity,
+    TransitionRequest,
     TriageActionPlan,
 )
 
@@ -46,12 +51,11 @@ def _to_response(row: IncidentORM) -> IncidentResponse:
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
-    """Application factory supporting isolated test databases and settings."""
+    """Application factory supporting isolated test databases, RBAC, and circuit breaker."""
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
 
     engine, session_factory = create_session_factory(cfg.database_url)
-
     with session_factory() as session:
         runbooks = list(session.scalars(select(RunbookORM)).all())
     retriever = HybridRunbookRetriever(runbooks)
@@ -59,6 +63,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         retriever=retriever,
         escalation_threshold=cfg.confidence_escalation_threshold,
     )
+    breaker = CircuitBreaker(failure_threshold=3, recovery_timeout_s=30.0)
+    counters = {"triaged": 0, "escalated": 0, "approved": 0, "resolved": 0}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -67,9 +73,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         engine.dispose()
         logger.info("Relay service shut down")
 
-    app = FastAPI(title="Relay AI Operations Backend", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Relay AI Operations Backend", version="0.2.0", lifespan=lifespan)
     app.state.session_factory = session_factory
     app.state.triage_engine = triage_engine
+    app.state.breaker = breaker
 
     app.add_middleware(
         SlidingWindowRateLimiter,
@@ -84,7 +91,25 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/health")
     def health(db: Session = Depends(get_db)) -> dict[str, str | int]:
         runbook_count = len(db.scalars(select(RunbookORM.id)).all())
-        return {"status": "ok", "service": cfg.app_name, "runbooks_indexed": runbook_count}
+        return {
+            "status": "ok",
+            "service": cfg.app_name,
+            "version": "0.2.0",
+            "runbooks_indexed": runbook_count,
+            "circuit_state": breaker.current_state().value,
+        }
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    def metrics() -> str:
+        breaker_open = 1 if breaker.current_state() == BreakerState.OPEN else 0
+        return (
+            f"relay_incidents_triaged_total {counters['triaged']}\n"
+            f"relay_incidents_escalated_total {counters['escalated']}\n"
+            f"relay_incidents_approved_total {counters['approved']}\n"
+            f"relay_incidents_resolved_total {counters['resolved']}\n"
+            f"relay_circuit_fallback_total {breaker.fallback_count}\n"
+            f"relay_circuit_open {breaker_open}\n"
+        )
 
     @app.post(
         "/v1/incidents",
@@ -94,6 +119,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     def create_and_triage_incident(
         payload: IncidentCreate,
         idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+        role: Role = Depends(resolve_role),
         db: Session = Depends(get_db),
     ) -> IncidentResponse:
         if idempotency_key:
@@ -104,7 +130,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 logger.info("Returning idempotent incident id=%s", existing.id)
                 return _to_response(existing)
 
-        plan = app.state.triage_engine.evaluate(payload)
+        plan, used_fallback = breaker.execute(
+            primary_fn=lambda: app.state.triage_engine.evaluate(payload),
+            fallback_fn=lambda: app.state.triage_engine.evaluate(payload),
+        )
+        plan = plan.model_copy(update={"used_circuit_fallback": used_fallback})
         incident_status = (
             IncidentStatus.ESCALATED if plan.requires_human_approval else IncidentStatus.TRIAGED
         )
@@ -120,14 +150,21 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             confidence=plan.confidence,
         )
         db.add(row)
+        db.flush()
+        db.add(
+            AuditLogORM(
+                incident_id=row.id,
+                actor_role=role.value,
+                event_type="incident_triaged",
+                detail=f"status={incident_status.value} severity={plan.severity.value} confidence={plan.confidence:.4f}",
+            )
+        )
         db.commit()
         db.refresh(row)
-        logger.info(
-            "Triaged incident id=%s severity=%s confidence=%.4f",
-            row.id,
-            row.severity,
-            row.confidence or 0.0,
-        )
+
+        counters["triaged"] += 1
+        if incident_status == IncidentStatus.ESCALATED:
+            counters["escalated"] += 1
         return _to_response(row)
 
     @app.get("/v1/incidents/{incident_id}", response_model=IncidentResponse)
@@ -136,6 +173,70 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if row is None:
             raise HTTPException(status_code=404, detail="Incident not found")
         return _to_response(row)
+
+    @app.post("/v1/incidents/{incident_id}/approve", response_model=IncidentResponse)
+    def approve_incident(
+        incident_id: int,
+        req: TransitionRequest,
+        role: Role = Depends(require_operator_or_admin),
+        db: Session = Depends(get_db),
+    ) -> IncidentResponse:
+        row = db.get(IncidentORM, incident_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        if row.status == IncidentStatus.RESOLVED.value:
+            raise HTTPException(status_code=409, detail="Incident is already resolved.")
+        row.status = IncidentStatus.APPROVED.value
+        db.add(
+            AuditLogORM(
+                incident_id=row.id,
+                actor_role=role.value,
+                event_type="operator_approved",
+                detail=req.note,
+            )
+        )
+        db.commit()
+        db.refresh(row)
+        counters["approved"] += 1
+        return _to_response(row)
+
+    @app.post("/v1/incidents/{incident_id}/resolve", response_model=IncidentResponse)
+    def resolve_incident(
+        incident_id: int,
+        req: TransitionRequest,
+        role: Role = Depends(require_operator_or_admin),
+        db: Session = Depends(get_db),
+    ) -> IncidentResponse:
+        row = db.get(IncidentORM, incident_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        row.status = IncidentStatus.RESOLVED.value
+        db.add(
+            AuditLogORM(
+                incident_id=row.id,
+                actor_role=role.value,
+                event_type="incident_resolved",
+                detail=req.note,
+            )
+        )
+        db.commit()
+        db.refresh(row)
+        counters["resolved"] += 1
+        return _to_response(row)
+
+    @app.get("/v1/incidents/{incident_id}/audit", response_model=list[AuditEntryResponse])
+    def get_incident_audit(incident_id: int, db: Session = Depends(get_db)) -> list[AuditEntryResponse]:
+        row = db.get(IncidentORM, incident_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        entries = list(
+            db.scalars(
+                select(AuditLogORM)
+                .where(AuditLogORM.incident_id == incident_id)
+                .order_by(AuditLogORM.id)
+            ).all()
+        )
+        return [AuditEntryResponse.model_validate(e) for e in entries]
 
     @app.get("/v1/incidents/{incident_id}/stream")
     async def stream_incident_events(incident_id: int, db: Session = Depends(get_db)):

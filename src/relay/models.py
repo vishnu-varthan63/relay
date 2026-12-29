@@ -1,11 +1,11 @@
-"""Domain schemas and SQLAlchemy ORM models for incidents and runbooks."""
+"""Domain schemas and SQLAlchemy ORM models for incidents, runbooks, and audit logs."""
 
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -24,6 +24,7 @@ class IncidentStatus(str, Enum):
     OPEN = "open"
     TRIAGED = "triaged"
     ESCALATED = "escalated"
+    APPROVED = "approved"
     RESOLVED = "resolved"
 
 
@@ -43,6 +44,21 @@ class IncidentORM(Base):
     status: Mapped[str] = mapped_column(String(16), default=IncidentStatus.OPEN.value)
     triage_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class AuditLogORM(Base):
+    """Immutable audit log capturing every triage, approval, fallback, and resolution event."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), nullable=False, index=True)
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    detail: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
@@ -70,6 +86,12 @@ class IncidentCreate(BaseModel):
     telemetry: dict[str, float | int | str | bool] = Field(default_factory=dict)
 
 
+class TransitionRequest(BaseModel):
+    """Operator note when approving or resolving an incident."""
+
+    note: str = Field(..., min_length=3, max_length=500)
+
+
 class RunbookHit(BaseModel):
     """Ranked runbook match returned by the hybrid retriever."""
 
@@ -89,8 +111,20 @@ class TriageActionPlan(BaseModel):
     cited_runbooks: list[RunbookHit] = Field(default_factory=list)
     confidence: float = Field(..., ge=0.0, le=1.0)
     requires_human_approval: bool
+    used_circuit_fallback: bool = False
     tool_dry_run_result: Optional[str] = None
     latency_ms: float = Field(..., ge=0.0)
+
+
+class AuditEntryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    incident_id: int
+    actor_role: str
+    event_type: str
+    detail: str
+    created_at: datetime
 
 
 class IncidentResponse(BaseModel):

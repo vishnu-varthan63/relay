@@ -1,41 +1,47 @@
-# Relay — AI-Integrated Operational Incident Triage Backend
+# Relay — Production AI Operations & Incident Triage Backend
 
-**Relay** is a production-style AI-integrated operational backend built with **FastAPI**, **SQLAlchemy**, **Pydantic v2**, and **Scikit-learn**. It ingests field/service incidents idempotently, retrieves matching operational runbooks using a hybrid semantic + lexical ranker, generates schema-validated action plans with human-approval escalation gates, executes safe read-only diagnostic dry-runs, and streams workflow stages over Server-Sent Events (SSE).
+**Relay** is a production-style AI-integrated operational incident triage backend built with **FastAPI**, **SQLAlchemy**, **Pydantic v2**, and **Scikit-learn**. It features idempotent ingestion, API-key RBAC (`viewer` / `operator` / `admin`), a thread-safe **Circuit Breaker** (`CLOSED -> OPEN -> HALF_OPEN`), hybrid semantic + lexical runbook retrieval, human-in-the-loop approval & resolution state transitions, an immutable SQL audit trail, SSE streaming, sliding-window rate limiting, and Prometheus `/metrics`.
 
-## Architecture
+## Architecture & Request Lifecycle
 
 ```mermaid
-flowchart LR
-    A["Client / Field Gateway<br/>POST /v1/incidents + Idempotency-Key"] --> B["Middleware<br/>X-Request-ID + Sliding-Window Rate Limiter"]
-    B --> C["Hybrid Runbook Retriever<br/>0.70 TF-IDF Cosine + 0.30 Jaccard"]
-    C --> D["TriageEngine<br/>Severity + Confidence + Escalation Gate"]
-    D --> E["Read-Only Diagnostic Dry-Run"]
-    D --> F["SQLAlchemy Persistence + SSE Stream"]
+sequenceDiagram
+    participant GW as Field Gateway
+    participant MW as RateLimiter + RequestID
+    participant CB as CircuitBreaker + HybridRetriever
+    participant DB as SQLAlchemy (Incidents + AuditLog)
+    participant OP as Operator (X-API-Key)
+
+    GW->>MW: POST /v1/incidents (Idempotency-Key)
+    MW->>CB: Rank Runbooks (0.70 TF-IDF + 0.30 Jaccard)
+    CB->>DB: Persist TriageActionPlan + AuditLog("incident_triaged")
+    DB-->>GW: 201 Created (escalated / triaged)
+    OP->>DB: POST /v1/incidents/{id}/approve (operator/admin)
+    OP->>DB: POST /v1/incidents/{id}/resolve (operator/admin)
 ```
 
 ## Module Breakdown
 
 | Module | Responsibility |
 | :--- | :--- |
-| `src/relay/config.py` | Environment-driven `Settings` via `pydantic-settings` (`RELAY_*`). |
-| `src/relay/logging_setup.py` | Single-line JSON structured logger with `contextvars`-propagated `X-Request-ID`. |
-| `src/relay/models.py` | SQLAlchemy ORM tables (`incidents`, `runbooks`) with unique `idempotency_key` constraint + Pydantic v2 API/triage schemas. |
-| `src/relay/database.py` | SQLAlchemy engine/session factory and idempotent seeding of operational runbooks (`rb-db-pool`, `rb-redis-oom`, `rb-sensor-drift`, `rb-llm-timeout`). |
-| `src/relay/ai/retriever.py` | `HybridRunbookRetriever` blending unigram+bigram TF-IDF cosine similarity (`0.70`) with token Jaccard overlap (`0.30`). |
-| `src/relay/ai/triage.py` | `TriageEngine` enforcing schema-validated `TriageActionPlan`, mandatory escalation on high/critical or low-confidence incidents, and read-only tool dry-runs. |
-| `src/relay/middleware.py` | Thread-safe sliding-window IP rate limiter (`HTTP 429`) and `X-Request-ID` correlation middleware. |
-| `src/relay/app.py` | FastAPI endpoints (`/health`, `/v1/incidents`, `/v1/incidents/{id}`, `/v1/incidents/{id}/stream`). |
+| `src/relay/auth.py` | `X-API-Key` role resolution (`viewer`, `operator`, `admin`) enforcing `401`/`403` guards on approval & resolution transitions. |
+| `src/relay/ai/circuit.py` | Thread-safe `CircuitBreaker` state machine (`CLOSED -> OPEN -> HALF_OPEN`) with automatic deterministic fallback counting. |
+| `src/relay/ai/retriever.py` | `HybridRunbookRetriever` blending unigram+bigram TF-IDF cosine similarity (`0.70`) with exact-token Jaccard overlap (`0.30`). |
+| `src/relay/ai/triage.py` | `TriageEngine` producing schema-validated `TriageActionPlan` outputs, confidence/severity escalation gates, and safe read-only diagnostic dry-runs. |
+| `src/relay/models.py` & `database.py` | SQLAlchemy ORM (`incidents`, `runbooks`, `audit_logs`) with unique `idempotency_key` enforcement and baseline runbook seeding. |
+| `src/relay/middleware.py` | `X-Request-ID` log correlation (`contextvars`) and sliding-window IP rate limiter (`HTTP 429`). |
+| `src/relay/app.py` | FastAPI endpoints (`/health`, `/metrics`, `/v1/incidents`, `/v1/incidents/{id}/approve`, `/resolve`, `/audit`, `/stream`). |
 
-## Observed Benchmark & Test Results
+## Observed Benchmark & Verification Results
 
 Measured via `pytest -v` and a 100-request sequential `POST /v1/incidents` throughput run (see [benchmarks_result.json](benchmarks_result.json)):
 
 | Check / Benchmark | Observed Result |
 | :--- | :--- |
-| **Pytest Integration Suite** | **4 / 4 passing** (`test_health_and_runbooks_seeded`, `test_idempotent_incident_triage_and_streaming`, `test_low_confidence_unknown_incident_escalates`, `test_rate_limiter_enforces_429`) |
-| **100 End-to-End Triaged Requests** | **`p50 = 22.76 ms`**, **`p95 = 26.85 ms`**, `p99 = 40.19 ms` |
+| **Pytest Integration Suite** | **4 / 4 passing** (`idempotency`, `RBAC 403/200`, `audit trail`, `CircuitBreaker OPEN transition`, `429 rate limiting`) |
+| **100 End-to-End Triaged Requests** | **`p50 = 18.74 ms`**, **`p95 = 21.97 ms`**, `p99 = 24.93 ms` |
 
-## Quickstart & API Example
+## Quickstart & Docker
 
 ```bash
 pip install -e ".[dev]"
@@ -43,19 +49,6 @@ pytest -v
 uvicorn relay.app:app --host 0.0.0.0 --port 8000
 ```
 
-```bash
-curl -X POST http://127.0.0.1:8000/v1/incidents \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: req-001" \
-  -d '{
-    "source_system": "auv-telemetry-gw",
-    "title": "IMU heading drift and sensor packet drop",
-    "description": "Experiencing IMU drift with serial checksum mismatch and telemetry heartbeat gaps.",
-    "telemetry": {"packet_drop_pct": 8.4, "depth_m": 42.5}
-  }'
-```
-
-## Docker
 ```bash
 docker compose up --build
 ```

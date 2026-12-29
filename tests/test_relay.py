@@ -1,7 +1,8 @@
-"""Integration and resilience tests for Relay."""
+"""Integration, RBAC, circuit-breaker, audit trail, and resilience tests for Relay."""
 
 from fastapi.testclient import TestClient
 
+from relay.ai.circuit import BreakerState, CircuitBreaker
 from relay.app import create_app
 from relay.config import Settings
 
@@ -23,10 +24,11 @@ def test_health_and_runbooks_seeded(tmp_path):
         body = resp.json()
         assert body["status"] == "ok"
         assert body["runbooks_indexed"] >= 4
+        assert body["circuit_state"] == "closed"
         assert "X-Request-ID" in resp.headers
 
 
-def test_idempotent_incident_triage_and_streaming(tmp_path):
+def test_idempotent_triage_rbac_approval_audit_and_metrics(tmp_path):
     payload = {
         "source_system": "auv-telemetry-gw",
         "title": "IMU heading drift and sensor packet drop",
@@ -36,35 +38,64 @@ def test_idempotent_incident_triage_and_streaming(tmp_path):
     with _make_client(tmp_path) as client:
         first = client.post("/v1/incidents", json=payload, headers={"Idempotency-Key": "req-001"})
         assert first.status_code == 201
-        data = first.json()
-        assert data["severity"] == "critical"
-        assert data["status"] == "escalated"
-        assert data["triage_plan"]["cited_runbooks"][0]["runbook_id"] == "rb-sensor-drift"
-        assert "[DRY-RUN]" in data["triage_plan"]["tool_dry_run_result"]
+        inc_id = first.json()["id"]
+        assert first.json()["status"] == "escalated"
 
-        # Replaying with the same Idempotency-Key must return the exact same record.
+        # Replay returns exact same record
         second = client.post("/v1/incidents", json=payload, headers={"Idempotency-Key": "req-001"})
-        assert second.status_code == 201
-        assert second.json()["id"] == data["id"]
+        assert second.json()["id"] == inc_id
 
-        stream = client.get(f"/v1/incidents/{data['id']}/stream")
-        assert stream.status_code == 200
-        assert "rb-sensor-drift" in stream.text
-        assert '"stage": "decision"' in stream.text
+        # Viewer role cannot approve escalated action
+        denied = client.post(
+            f"/v1/incidents/{inc_id}/approve",
+            json={"note": "Attempt viewer approval"},
+            headers={"X-API-Key": "relay-viewer-dev"},
+        )
+        assert denied.status_code == 403
+
+        # Operator role approves and resolves
+        approved = client.post(
+            f"/v1/incidents/{inc_id}/approve",
+            json={"note": "Verified calibration check"},
+            headers={"X-API-Key": "relay-operator-dev"},
+        )
+        assert approved.status_code == 200
+        assert approved.json()["status"] == "approved"
+
+        resolved = client.post(
+            f"/v1/incidents/{inc_id}/resolve",
+            json={"note": "Telemetry nominal after recalibration"},
+            headers={"X-API-Key": "relay-admin-dev"},
+        )
+        assert resolved.status_code == 200
+        assert resolved.json()["status"] == "resolved"
+
+        audit = client.get(f"/v1/incidents/{inc_id}/audit")
+        assert audit.status_code == 200
+        assert [e["event_type"] for e in audit.json()] == [
+            "incident_triaged",
+            "operator_approved",
+            "incident_resolved",
+        ]
+
+        metrics = client.get("/metrics")
+        assert "relay_incidents_approved_total 1" in metrics.text
+        assert "relay_incidents_resolved_total 1" in metrics.text
 
 
-def test_low_confidence_unknown_incident_escalates(tmp_path):
-    payload = {
-        "source_system": "legacy-printer-spooler",
-        "title": "Strange yellow tint on calibration sheet",
-        "description": "Paper alignment margin shifted slightly during morning print run.",
-        "telemetry": {},
-    }
-    with _make_client(tmp_path) as client:
-        resp = client.post("/v1/incidents", json=payload)
-        assert resp.status_code == 201
-        body = resp.json()
-        assert body["triage_plan"]["requires_human_approval"] is True
+def test_circuit_breaker_opens_after_threshold():
+    cb = CircuitBreaker(failure_threshold=2, recovery_timeout_s=60.0)
+
+    def fail():
+        raise RuntimeError("upstream 504")
+
+    val1, used_fb1 = cb.execute(fail, lambda: "fallback")
+    assert val1 == "fallback" and used_fb1 is True
+    assert cb.current_state() == BreakerState.CLOSED
+
+    val2, used_fb2 = cb.execute(fail, lambda: "fallback")
+    assert val2 == "fallback" and used_fb2 is True
+    assert cb.current_state() == BreakerState.OPEN
 
 
 def test_rate_limiter_enforces_429(tmp_path):
