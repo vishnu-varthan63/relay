@@ -92,6 +92,16 @@ class TransitionRequest(BaseModel):
     note: str = Field(..., min_length=3, max_length=500)
 
 
+class RunbookCreate(BaseModel):
+    """Schema for hot-reloading a new operational runbook into the live index."""
+
+    id: str = Field(..., min_length=3, max_length=64)
+    domain: str = Field(..., min_length=2, max_length=64)
+    title: str = Field(..., min_length=3, max_length=200)
+    content: str = Field(..., min_length=10, max_length=4000)
+    recommended_action: str = Field(..., min_length=3, max_length=128)
+
+
 class RunbookHit(BaseModel):
     """Ranked runbook match returned by the hybrid retriever."""
 

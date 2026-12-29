@@ -40,3 +40,14 @@ def require_operator_or_admin(x_api_key: str | None = Header(default=None, alias
             detail="Insufficient role: operator or admin required for state transitions.",
         )
     return role
+
+
+def require_admin(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> Role:
+    """Restrict runbook hot-reloading and admin config actions to admin keys."""
+    role = resolve_role(x_api_key)
+    if role != Role.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient role: admin required.",
+        )
+    return role
