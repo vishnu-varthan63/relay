@@ -1,0 +1,8 @@
+services:
+  relay:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      RELAY_DATABASE_URL: "sqlite:///./relay.db"
+      RELAY_LOG_LEVEL: "INFO"
