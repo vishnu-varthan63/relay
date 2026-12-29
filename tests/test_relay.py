@@ -1,10 +1,13 @@
 """Integration, RBAC, circuit-breaker, audit trail, and resilience tests for Relay."""
 
+import asyncio
+
 from fastapi.testclient import TestClient
 
 from relay.ai.circuit import BreakerState, CircuitBreaker
 from relay.app import create_app
 from relay.config import Settings
+from relay.worker import AsyncRetryDispatcher, DispatchJob
 
 
 def _make_client(tmp_path, max_requests: int = 100) -> TestClient:
@@ -104,3 +107,69 @@ def test_rate_limiter_enforces_429(tmp_path):
         assert client.get("/v1/incidents/999").status_code == 404
         blocked = client.get("/v1/incidents/999")
         assert blocked.status_code == 429
+
+
+def test_pagination_filtering_and_admin_runbook_hot_reload(tmp_path):
+    with _make_client(tmp_path) as client:
+        forbidden = client.post(
+            "/v1/runbooks",
+            json={
+                "id": "rb-dvl-lock",
+                "domain": "navigation",
+                "title": "DVL Bottom-Lock Recovery",
+                "content": "Switch to dead-reckoning INS when DVL bottom lock drops in turbid water.",
+                "recommended_action": "enable_ins_dead_reckoning",
+            },
+            headers={"X-API-Key": "relay-operator-dev"},
+        )
+        assert forbidden.status_code == 403
+
+        created = client.post(
+            "/v1/runbooks",
+            json={
+                "id": "rb-dvl-lock",
+                "domain": "navigation",
+                "title": "DVL Bottom-Lock Recovery",
+                "content": "Switch to dead-reckoning INS when DVL bottom lock drops in turbid water.",
+                "recommended_action": "enable_ins_dead_reckoning",
+            },
+            headers={"X-API-Key": "relay-admin-dev"},
+        )
+        assert created.status_code == 201
+        assert created.json()["total_runbooks"] >= 5
+
+        triage = client.post(
+            "/v1/incidents",
+            json={
+                "source_system": "auv-nav",
+                "title": "DVL bottom lock dropped in turbid harbour",
+                "description": "Doppler velocity lock lost; dead-reckoning transition required.",
+                "telemetry": {"packet_drop_pct": 6.0},
+            },
+        )
+        assert triage.status_code == 201
+        assert triage.json()["triage_plan"]["cited_runbooks"][0]["runbook_id"] == "rb-dvl-lock"
+
+        filtered = client.get("/v1/incidents?status=escalated&severity=critical&limit=10")
+        assert filtered.status_code == 200
+        assert len(filtered.json()) == 1
+
+
+def test_async_retry_dispatcher_routes_permanent_failures_to_dlq():
+    dispatcher = AsyncRetryDispatcher(max_retries=2, base_delay_s=0.001)
+    attempts = {"n": 0}
+
+    async def flaky_then_ok(_job: DispatchJob):
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise RuntimeError("transient 503")
+
+    async def always_fail(_job: DispatchJob):
+        raise RuntimeError("permanent 500")
+
+    ok = asyncio.run(dispatcher.dispatch_with_retry(DispatchJob(1, "triaged", {}), flaky_then_ok))
+    bad = asyncio.run(dispatcher.dispatch_with_retry(DispatchJob(2, "triaged", {}), always_fail))
+    assert ok is True
+    assert bad is False
+    assert dispatcher.stats.delivered == 1
+    assert dispatcher.stats.dead_lettered == 1

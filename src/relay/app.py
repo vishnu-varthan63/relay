@@ -6,7 +6,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from relay.ai.circuit import BreakerState, CircuitBreaker
 from relay.ai.retriever import HybridRunbookRetriever
 from relay.ai.triage import TriageEngine
-from relay.auth import Role, require_operator_or_admin, resolve_role
+from relay.auth import Role, require_admin, require_operator_or_admin, resolve_role
 from relay.config import Settings, get_settings
 from relay.database import create_session_factory, iter_session
 from relay.logging_setup import configure_logging
@@ -26,11 +26,13 @@ from relay.models import (
     IncidentORM,
     IncidentResponse,
     IncidentStatus,
+    RunbookCreate,
     RunbookORM,
     Severity,
     TransitionRequest,
     TriageActionPlan,
 )
+from relay.worker import AsyncRetryDispatcher, DispatchJob
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         escalation_threshold=cfg.confidence_escalation_threshold,
     )
     breaker = CircuitBreaker(failure_threshold=3, recovery_timeout_s=30.0)
+    dispatcher = AsyncRetryDispatcher(max_retries=2)
     counters = {"triaged": 0, "escalated": 0, "approved": 0, "resolved": 0}
 
     @asynccontextmanager
@@ -77,6 +80,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.session_factory = session_factory
     app.state.triage_engine = triage_engine
     app.state.breaker = breaker
+    app.state.dispatcher = dispatcher
 
     app.add_middleware(
         SlidingWindowRateLimiter,
@@ -166,6 +170,43 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if incident_status == IncidentStatus.ESCALATED:
             counters["escalated"] += 1
         return _to_response(row)
+
+    @app.get("/v1/incidents", response_model=list[IncidentResponse])
+    def list_incidents(
+        status_filter: Optional[IncidentStatus] = Query(default=None, alias="status"),
+        severity_filter: Optional[Severity] = Query(default=None, alias="severity"),
+        source_system: Optional[str] = Query(default=None),
+        limit: int = Query(default=25, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        db: Session = Depends(get_db),
+    ) -> list[IncidentResponse]:
+        stmt = select(IncidentORM).order_by(IncidentORM.id.desc())
+        if status_filter is not None:
+            stmt = stmt.where(IncidentORM.status == status_filter.value)
+        if severity_filter is not None:
+            stmt = stmt.where(IncidentORM.severity == severity_filter.value)
+        if source_system is not None:
+            stmt = stmt.where(IncidentORM.source_system == source_system)
+        rows = list(db.scalars(stmt.offset(offset).limit(limit)).all())
+        return [_to_response(r) for r in rows]
+
+    @app.post("/v1/runbooks", status_code=status.HTTP_201_CREATED)
+    def add_and_reload_runbook(
+        payload: RunbookCreate,
+        _admin: Role = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ) -> dict[str, str | int]:
+        if db.get(RunbookORM, payload.id) is not None:
+            raise HTTPException(status_code=409, detail="Runbook ID already exists.")
+        db.add(RunbookORM(**payload.model_dump(), safe_for_auto_dry_run=1))
+        db.commit()
+        all_runbooks = list(db.scalars(select(RunbookORM)).all())
+        new_retriever = HybridRunbookRetriever(all_runbooks)
+        app.state.triage_engine = TriageEngine(
+            retriever=new_retriever,
+            escalation_threshold=cfg.confidence_escalation_threshold,
+        )
+        return {"status": "reloaded", "runbook_id": payload.id, "total_runbooks": len(all_runbooks)}
 
     @app.get("/v1/incidents/{incident_id}", response_model=IncidentResponse)
     def get_incident(incident_id: int, db: Session = Depends(get_db)) -> IncidentResponse:
